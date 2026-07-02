@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bayescaliframework"
+version = "0.1.0"
+description = "Bayesian calibration framework for computer simulators with GP emulators and discrepancy models."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "scipy",
+    "torch",
+    "gpytorch",
+    "botorch",
+    "matplotlib",
+    "seaborn",
+    "pandas",
+]
+
+[tool.setuptools.packages.find]
+include = ["BayesCaliFramework*"]
+

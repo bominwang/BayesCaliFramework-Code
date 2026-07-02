@@ -1,0 +1,322 @@
+# -*- coding: utf-8 -*-
+"""Run slow-simulator S-GaSP on Case04 with a PCA-GP FieldEmulator."""
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+
+CASE_DIR = Path(__file__).resolve().parent
+ROOT = CASE_DIR.parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+if str(CASE_DIR) not in sys.path:
+    sys.path.insert(0, str(CASE_DIR))
+
+from BayesCaliFramework.Wrapper import SKOH  # noqa: E402
+from case04_run_utils import (  # noqa: E402
+    CASE04,
+    CASE_LABEL,
+    DEFAULT_FIELD_DOE_DIR,
+    DEFAULT_FIELD_DOE_SEEDS,
+    DEFAULT_TRAINING_SIZES,
+    THETA_COLUMNS,
+    generate_observation_data,
+    load_field_training_set,
+    make_prediction_grid,
+    make_run_seeds,
+    prediction_metrics,
+    pseudo_true_theta_np,
+    resolve_device,
+    save_artifact,
+    set_seed,
+    theta_metrics,
+    train_field_emulator,
+    write_json,
+)
+
+OUT_DIR = CASE_DIR / "outputs" / "sgasp"
+METHOD_LABEL = "S-GaSP"
+
+
+def _as_array(value: Any) -> np.ndarray:
+    return np.asarray(value, dtype=float)
+
+
+def _compact_numeric(value: Any) -> dict[str, Any] | float | str | None:
+    try:
+        array = _as_array(value)
+    except Exception:
+        if isinstance(value, (str, int, float, bool)) or value is None:
+            return value
+        return str(type(value).__name__)
+    if array.ndim == 0:
+        return float(array)
+    finite = array[np.isfinite(array)]
+    if finite.size == 0:
+        return {"shape": list(array.shape), "finite_count": 0}
+    return {
+        "shape": list(array.shape),
+        "min": float(np.min(finite)),
+        "max": float(np.max(finite)),
+        "mean": float(np.mean(finite)),
+    }
+
+
+def _compact_emulator_summary(summary: dict[str, Any]) -> dict[str, Any]:
+    compact = {key: value for key, value in summary.items() if key != "gp_hyperparameters"}
+    hyper = summary.get("gp_hyperparameters")
+    if isinstance(hyper, dict):
+        compact["gp_hyperparameters"] = {
+            key: _compact_numeric(value)
+            for key, value in hyper.items()
+        }
+    return compact
+
+
+def _run_one(n_sim: int, doe_seed: int, args: argparse.Namespace, device: torch.device) -> dict[str, Any]:
+    seeds = make_run_seeds(int(args.seed), int(doe_seed), int(n_sim))
+    set_seed(int(seeds["run_seed"]))
+
+    field_data = load_field_training_set(
+        doe_dir=Path(args.doe_dir),
+        seed=int(doe_seed),
+        n_sim=int(n_sim),
+        dtype=torch.float64,
+        device=device,
+    )
+    set_seed(int(seeds["emulator_seed"]))
+    emulator = train_field_emulator(
+        theta_train=field_data["theta_train"],
+        field_train=field_data["field_train"],
+        field_points=field_data["field_points"],
+        kernel=args.kernel,
+        matern_nu=float(args.matern_nu),
+        adam_steps=int(args.gp_adam_steps),
+        adam_lr=float(args.gp_adam_lr),
+        emulator_nugget=float(args.emulator_nugget),
+        energy_threshold=float(args.pca_energy_threshold),
+        n_components=args.pca_components,
+        standardize_field=not args.no_standardize_field,
+        dtype=torch.float64,
+        device=device,
+        verbose=args.verbose,
+    )
+
+    field = generate_observation_data(
+        n_obs=int(args.n_observations),
+        seed=int(seeds["observation_seed"]),
+        dtype=torch.float64,
+        device=device,
+        obs_noise_std=float(args.obs_noise_std),
+    )
+    x_obs = torch.as_tensor(field["x_obs"], dtype=torch.float64, device=device)
+    y_field = torch.as_tensor(field["y_obs"], dtype=torch.float64, device=device)
+
+    model = SKOH(
+        emulator=emulator,
+        theta_prior=list(CASE04.theta_bounds),
+        y_field=y_field,
+        X_obs=x_obs,
+        obs_noise_var=float(args.obs_noise_std) ** 2,
+        constraint_points=None,
+        lambda_scale=args.lambda_scale,
+    )
+
+    start = time.perf_counter()
+    model.fit(
+        n_particles=int(args.n_particles),
+        n_mh_steps=int(args.n_mh_steps),
+        initial_beta=float(args.initial_beta),
+        target_cov=float(args.target_cov),
+        adapt_beta=not args.no_adapt_beta,
+        proposal_type=args.proposal_type,
+        mcmc_verbose=args.verbose,
+        seed=int(seeds["inference_seed"]),
+    )
+    elapsed_sec = time.perf_counter() - start
+
+    theta_samples = model.posterior_samples()
+    state_samples = model.posterior_state_samples()
+    summary = model.posterior_summary()
+    pred: dict[str, Any] | None = None
+    pred_metrics: dict[str, float] | None = None
+    x_eval_np: np.ndarray | None = None
+    y_truth_eval: np.ndarray | None = None
+    if not args.skip_prediction:
+        set_seed(int(seeds["prediction_seed"]))
+        x_eval = make_prediction_grid(int(args.prediction_grid_size), dtype=torch.float64, device=device)
+        y_truth_eval = CASE04.truth_at(x_eval).detach().cpu().numpy().reshape(-1, 1)
+        pred = model.predict_with_uncertainty(
+            x_eval,
+            n_samples=min(int(args.prediction_samples), int(theta_samples.shape[0])),
+            include_obs_noise=bool(args.prediction_include_obs_noise),
+        )
+        pred_metrics = prediction_metrics(prediction=pred, x_eval=x_eval, y_truth=y_truth_eval)
+        x_eval_np = x_eval.detach().cpu().numpy()
+
+    emulator_summary = emulator.summary()
+    result = {
+        "schema_version": 1,
+        "method": METHOD_LABEL,
+        "wrapper": "SKOH",
+        "emulator": "FieldEmulator-PCA-GP",
+        "case": CASE_LABEL,
+        "n_observations": int(args.n_observations),
+        "n_simulator_samples": int(n_sim),
+        "doe_seed": int(doe_seed),
+        "seed": int(seeds["run_seed"]),
+        "base_seed": int(args.seed),
+        "seeds": seeds,
+        "config": vars(args).copy(),
+        "device": str(device),
+        "theta_columns": list(THETA_COLUMNS),
+        "theta_bounds": [list(item) for item in CASE04.theta_bounds],
+        "true_theta": list(CASE04.true_theta),
+        "projection_theta": pseudo_true_theta_np(recompute=bool(args.recompute_projection)),
+        "obs_noise_std": float(args.obs_noise_std),
+        "field_doe_path": str(field_data["path"]),
+        "field_doe_metadata": {
+            "grid_size": int(field_data["grid_size"]),
+            "field_dim": int(field_data["field_train"].shape[1]),
+            "n_steps": int(field_data["n_steps"]),
+            "dt": float(field_data["dt"]),
+        },
+        "emulator_summary": emulator_summary,
+        "emulator_summary_compact": _compact_emulator_summary(emulator_summary),
+        "discrepancy_hyperparameters": model.discrepancy_hyperparameters(),
+        "posterior_summary": summary,
+        "calibration_metrics": theta_metrics(theta_samples),
+        "prediction_metrics": pred_metrics,
+        "elapsed_sec": float(elapsed_sec),
+        "X_obs": field["x_obs"],
+        "y_obs": field["y_obs"],
+        "y_true_obs": field["y_true"],
+        "theta_train": field_data["theta_train"].detach().cpu().numpy(),
+        "field_train_shape": list(field_data["field_train"].shape),
+        "field_points": field_data["field_points"].detach().cpu().numpy(),
+        "theta_samples": theta_samples,
+        "state_samples": state_samples,
+        "x_eval": x_eval_np,
+        "y_truth_eval": y_truth_eval,
+        "prediction": pred,
+    }
+    artifact_path = OUT_DIR / f"case04_sgasp_nobs{int(args.n_observations):03d}_nsim{int(n_sim):03d}_doeseed{int(doe_seed)}.pt"
+    result["artifact_path"] = save_artifact(artifact_path, result)
+
+    index_path = OUT_DIR / f"case04_sgasp_nobs{int(args.n_observations):03d}_nsim{int(n_sim):03d}_doeseed{int(doe_seed)}.json"
+    write_json(
+        index_path,
+        {
+            key: result[key]
+            for key in (
+                "schema_version",
+                "method",
+                "wrapper",
+                "emulator",
+                "case",
+                "n_observations",
+                "n_simulator_samples",
+                "doe_seed",
+                "seed",
+                "seeds",
+                "config",
+                "device",
+                "theta_columns",
+                "theta_bounds",
+                "true_theta",
+                "projection_theta",
+                "field_doe_path",
+                "field_doe_metadata",
+                "emulator_summary_compact",
+                "discrepancy_hyperparameters",
+                "posterior_summary",
+                "calibration_metrics",
+                "prediction_metrics",
+                "elapsed_sec",
+                "artifact_path",
+            )
+        },
+    )
+    result["index_path"] = str(index_path)
+    return result
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--doe-dir", type=Path, default=DEFAULT_FIELD_DOE_DIR)
+    parser.add_argument("--doe-seeds", type=int, nargs="+", default=list(DEFAULT_FIELD_DOE_SEEDS))
+    parser.add_argument("--n-sim", type=int, nargs="+", default=list(DEFAULT_TRAINING_SIZES))
+    parser.add_argument("--seed", type=int, default=20260614)
+    parser.add_argument("--device", type=str, default="cuda")
+    parser.add_argument("--cuda-memory-fraction", type=float, default=0.8)
+    parser.add_argument("--n-observations", type=int, default=CASE04.n_observations)
+    parser.add_argument("--obs-noise-std", type=float, default=CASE04.obs_noise_std)
+    parser.add_argument("--emulator-nugget", type=float, default=CASE04.emulator_nugget)
+    parser.add_argument("--kernel", type=str, default="matern", choices=["rbf", "matern"])
+    parser.add_argument("--matern-nu", type=float, default=2.5)
+    parser.add_argument("--gp-adam-steps", type=int, default=260)
+    parser.add_argument("--gp-adam-lr", type=float, default=0.03)
+    parser.add_argument("--pca-energy-threshold", type=float, default=0.999)
+    parser.add_argument("--pca-components", type=int, default=None)
+    parser.add_argument("--no-standardize-field", action="store_true")
+    parser.add_argument("--lambda-scale", type=float, default=None)
+    parser.add_argument("--n-particles", type=int, default=400)
+    parser.add_argument("--n-mh-steps", type=int, default=5)
+    parser.add_argument("--initial-beta", type=float, default=0.20)
+    parser.add_argument("--target-cov", type=float, default=1.0)
+    parser.add_argument("--proposal-type", type=str, default="hybrid_mixture")
+    parser.add_argument("--prediction-grid-size", type=int, default=24)
+    parser.add_argument("--prediction-samples", type=int, default=80)
+    parser.add_argument("--prediction-include-obs-noise", action="store_true")
+    parser.add_argument("--skip-prediction", action="store_true")
+    parser.add_argument("--recompute-projection", action="store_true")
+    parser.add_argument("--no-adapt-beta", action="store_true")
+    parser.add_argument("--quick", action="store_true")
+    parser.add_argument("--verbose", action="store_true")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    if args.quick:
+        args.doe_seeds = [int(args.doe_seeds[0])]
+        args.n_sim = [int(args.n_sim[0])]
+        args.n_particles = min(int(args.n_particles), 32)
+        args.n_mh_steps = min(int(args.n_mh_steps), 1)
+        args.prediction_grid_size = min(int(args.prediction_grid_size), 8)
+        args.prediction_samples = min(int(args.prediction_samples), 8)
+        args.gp_adam_steps = min(int(args.gp_adam_steps), 20)
+
+    device = resolve_device(args.device, args.cuda_memory_fraction)
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    for doe_seed in args.doe_seeds:
+        for n_sim in args.n_sim:
+            print(
+                f"[{METHOD_LABEL}] case04, n_obs={int(args.n_observations)}, "
+                f"n_sim={int(n_sim)}, doe_seed={int(doe_seed)}, device={device}"
+            )
+            result = _run_one(int(n_sim), int(doe_seed), args, device)
+            metrics = result["calibration_metrics"]
+            pred_metrics = result.get("prediction_metrics") or {}
+            theta_mean = [
+                metrics.get(f"{name}_mean", np.nan)
+                for name in THETA_COLUMNS
+            ]
+            print(
+                "  theta_mean="
+                f"({theta_mean[0]:.5f}, {theta_mean[1]:.5f}, {theta_mean[2]:.5f}, {theta_mean[3]:.5f}), "
+                f"dist_proj={metrics.get('posterior_mean_normalized_distance_to_projection', np.nan):.4f}, "
+                f"rmse={pred_metrics.get('prediction_rmse', np.nan):.4e}, "
+                f"elapsed={float(result['elapsed_sec']):.2f}s, "
+                f"artifact={result['artifact_path']}"
+            )
+
+
+if __name__ == "__main__":
+    main()

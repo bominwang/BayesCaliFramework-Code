@@ -1,0 +1,615 @@
+# -*- coding: utf-8 -*-
+"""Run WIMSE active learning with OKOH on demo Case01."""
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+
+CASE_DIR = Path(__file__).resolve().parent
+ROOT = CASE_DIR.parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+if str(CASE_DIR) not in sys.path:
+    sys.path.insert(0, str(CASE_DIR))
+
+from BayesCaliFramework.ActiveLearning import select_joint_wimse_points  # noqa: E402
+from BayesCaliFramework.Discrepancy import KOHDiscrepancyConfig  # noqa: E402
+from BayesCaliFramework.Simulator.gp_model import GPModelConfig  # noqa: E402
+from BayesCaliFramework.Simulator.gp_training import ScalarEmulator, ScalarEmulatorConfig  # noqa: E402
+from BayesCaliFramework.Wrapper import OKOH  # noqa: E402
+from case01_run_utils import (  # noqa: E402
+    CASE01,
+    generate_field_data,
+    make_field_sobol_design,
+    make_run_seeds,
+    make_uniform_grid,
+    mode_metrics,
+    prediction_metrics,
+    resolve_device,
+    save_artifact,
+    set_seed,
+)
+from problem_definition import eta_simulator  # noqa: E402
+from run_okoh import (  # noqa: E402
+    _outputscale_samples,
+    _posterior_state_samples,
+    _save_discrepancy_figure,
+    _save_prediction_figure,
+    _save_std_decomposition_figure,
+    _save_theta_kde_figure,
+)
+
+OUT_DIR = CASE_DIR / "outputs" / "al_okoh"
+METHOD_LABEL = "AL-OKOH-WIMSE"
+
+
+def _to_numpy(value: torch.Tensor | np.ndarray | float | int | None) -> Any:
+    if value is None:
+        return None
+    if isinstance(value, torch.Tensor):
+        return value.detach().cpu().numpy()
+    if isinstance(value, np.ndarray):
+        return value
+    return value
+
+
+def _initial_simulator_tensors(
+    *,
+    n_initial: int,
+    seed: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    design = make_field_sobol_design(
+        int(n_initial),
+        theta_bounds=CASE01.theta_bounds,
+        seed=int(seed),
+        dtype=torch.float64,
+        device=device,
+    )
+    values = eta_simulator(design).reshape(-1, 1)
+    return design[:, 0:1], design[:, 1:2], values
+
+
+def _fit_emulator_from_tensors(
+    *,
+    x_sim: torch.Tensor,
+    theta_sim: torch.Tensor,
+    y_sim: torch.Tensor,
+    args: argparse.Namespace,
+    device: torch.device,
+    seed: int,
+) -> ScalarEmulator:
+    set_seed(int(seed))
+    gp_config = GPModelConfig(
+        kernel=args.emulator_kernel,  # type: ignore[arg-type]
+        matern_nu=2.5,
+        use_ard=True,
+        learn_noise=False,
+        deterministic_noise=float(CASE01.emulator_nugget),
+        normalize_inputs=True,
+        standardize_outputs=True,
+        adam_steps=int(args.emulator_adam_steps),
+    )
+    return ScalarEmulator(
+        ScalarEmulatorConfig(
+            gp_config=gp_config,
+            dtype=torch.float64,
+            device=device,
+            verbose=bool(args.verbose),
+        )
+    ).fit(x_sim, theta_sim, y_sim)
+
+
+def _fit_okoh(
+    *,
+    emulator: ScalarEmulator,
+    field: dict[str, np.ndarray],
+    args: argparse.Namespace,
+    device: torch.device,
+    seed: int,
+) -> tuple[OKOH, float]:
+    x_obs = torch.as_tensor(field["x_obs"], dtype=emulator.dtype, device=device)
+    y_field = torch.as_tensor(field["y_obs"], dtype=emulator.dtype, device=device)
+    outputscale_bounds = None
+    if args.outputscale_lower is not None or args.outputscale_upper is not None:
+        if args.outputscale_lower is None or args.outputscale_upper is None:
+            raise ValueError("--outputscale-lower and --outputscale-upper must be supplied together")
+        outputscale_bounds = (float(args.outputscale_lower), float(args.outputscale_upper))
+
+    model = OKOH(
+        emulator=emulator,
+        theta_prior=[CASE01.theta_bounds],
+        y_field=y_field,
+        X_obs=x_obs,
+        obs_noise_var=float(args.obs_noise_std) ** 2,
+        discrepancy_config=KOHDiscrepancyConfig(
+            kernel="rbf",
+            matern_nu=2.5,
+            ard=True,
+            mean_type="zero",
+            dtype=emulator.dtype,
+            device=device,
+        ),
+        projection_ridge=float(args.projection_ridge),
+        pinv_rcond=float(args.pinv_rcond),
+        outputscale_bounds=outputscale_bounds,
+    )
+    start = time.perf_counter()
+    model.fit(
+        n_quadrature=args.n_quadrature,
+        n_particles=int(args.n_particles),
+        n_mh_steps=int(args.n_mh_steps),
+        initial_beta=float(args.initial_beta),
+        target_cov=float(args.target_cov),
+        adapt_beta=not args.no_adapt_beta,
+        proposal_type=args.proposal_type,
+        mcmc_verbose=args.verbose,
+        seed=int(seed),
+    )
+    return model, time.perf_counter() - start
+
+
+def _target_points(
+    *,
+    mode: str,
+    x_obs: torch.Tensor,
+    args: argparse.Namespace,
+    device: torch.device,
+) -> torch.Tensor | None:
+    if mode == "obs":
+        return x_obs
+    if mode == "uniform":
+        return make_uniform_grid(int(args.al_n_x_target), dtype=torch.float64, device=device)
+    if mode == "sobol":
+        return None
+    raise ValueError("--al-target-mode must be obs, uniform, or sobol")
+
+
+def _select_new_points(
+    *,
+    emulator: ScalarEmulator,
+    theta_samples: np.ndarray,
+    x_obs: torch.Tensor,
+    x_sim: torch.Tensor,
+    theta_sim: torch.Tensor,
+    batch_size: int,
+    args: argparse.Namespace,
+    device: torch.device,
+    seed: int,
+):
+    x_target = _target_points(mode=args.al_target_mode, x_obs=x_obs, args=args, device=device)
+    return select_joint_wimse_points(
+        emulator=emulator,
+        theta_samples=theta_samples,
+        theta_bounds=[CASE01.theta_bounds],
+        x_bounds=[CASE01.x_bounds],
+        x_target=x_target,
+        n_candidates=int(args.al_n_candidates),
+        n_x_candidates=None if args.al_n_x_candidates <= 0 else int(args.al_n_x_candidates),
+        max_theta_candidates=None if args.al_max_theta_candidates <= 0 else int(args.al_max_theta_candidates),
+        n_x_target=int(args.al_n_x_target),
+        max_theta_targets=None if args.al_max_theta_targets <= 0 else int(args.al_max_theta_targets),
+        max_target_points=None if args.al_max_target_points <= 0 else int(args.al_max_target_points),
+        batch_size=int(batch_size),
+        sampler=args.al_sampler,
+        candidate_chunk_size=int(args.al_candidate_chunk_size),
+        existing_inputs=torch.cat([x_sim, theta_sim], dim=1),
+        exclude_training_inputs=True,
+        exclusion_radius=float(args.al_exclusion_radius),
+        observation_noise=0.0,
+        jitter=float(args.al_jitter),
+        seed=int(seed),
+    )
+
+
+def _compact_stage(
+    *,
+    stage: int,
+    n_sim: int,
+    theta_samples: np.ndarray,
+    model: OKOH,
+    elapsed_sec: float,
+    x_sim: torch.Tensor,
+    theta_sim: torch.Tensor,
+    y_sim: torch.Tensor,
+    x_eval: torch.Tensor,
+    y_truth: np.ndarray,
+    n_prediction_samples: int,
+) -> dict[str, Any]:
+    n_pred = min(int(n_prediction_samples), int(theta_samples.shape[0]))
+    prediction = model.predict_with_uncertainty(x_eval, n_samples=n_pred)
+    discrepancy_prediction = model.predict_discrepancy_with_uncertainty(x_eval, n_samples=n_pred)
+    return {
+        "stage": int(stage),
+        "n_simulator_samples": int(n_sim),
+        "elapsed_sec": float(elapsed_sec),
+        "training_data": {
+            "X_sim": np.concatenate(
+                [x_sim.detach().cpu().numpy(), theta_sim.detach().cpu().numpy()],
+                axis=1,
+            ),
+            "x_sim": x_sim.detach().cpu().numpy(),
+            "theta_sim": theta_sim.detach().cpu().numpy(),
+            "y_sim": y_sim.detach().cpu().numpy(),
+        },
+        "posterior": {
+            "theta_samples": theta_samples,
+            "state_samples": _posterior_state_samples(model),
+            "outputscale_samples": _outputscale_samples(model),
+            "summary": model.posterior_summary(),
+            "mode_metrics": mode_metrics(theta_samples),
+        },
+        "prediction_grid": {
+            "x_eval": x_eval.detach().cpu().numpy(),
+            "y_truth": y_truth,
+            "n_prediction_samples": int(n_pred),
+            "prediction": prediction,
+            "discrepancy_prediction": discrepancy_prediction,
+            "metrics": prediction_metrics(model, x_eval, y_truth, n_pred, prediction=prediction),
+        },
+        "posterior_summary": model.posterior_summary(),
+        "mode_metrics": mode_metrics(theta_samples),
+        "discrepancy_hyperparameters": model.discrepancy_hyperparameters(),
+        "projection_diagnostics": model.projection_diagnostics(),
+    }
+
+
+def _wimse_curve(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    curve: list[dict[str, Any]] = []
+    for item in history:
+        selected = item.get("selected")
+        if selected is None:
+            continue
+        scores = np.asarray(selected["scores"], dtype=float).reshape(-1)
+        inputs = np.asarray(selected["inputs"], dtype=float).reshape(-1, 2)
+        curve.append(
+            {
+                "stage": int(item["stage"]),
+                "n_simulator_samples": int(item["n_simulator_samples"]),
+                "selected_scores": scores,
+                "selected_x": inputs[:, 0],
+                "selected_theta": inputs[:, 1],
+            }
+        )
+    return curve
+
+
+def _run_one(n_obs: int, args: argparse.Namespace, device: torch.device) -> dict[str, Any]:
+    if int(args.initial_sim) < 2:
+        raise ValueError("--initial-sim must be at least 2 for GP training")
+    if int(args.max_sim) < int(args.initial_sim):
+        raise ValueError("--max-sim must be >= --initial-sim")
+    if int(args.batch_size) <= 0:
+        raise ValueError("--batch-size must be positive")
+
+    seeds = make_run_seeds(args.seed, n_obs, args.initial_sim)
+    run_seed = int(seeds["run_seed"])
+    set_seed(run_seed)
+
+    x_sim, theta_sim, y_sim = _initial_simulator_tensors(
+        n_initial=int(args.initial_sim),
+        seed=run_seed,
+        device=device,
+    )
+    field = generate_field_data(int(n_obs), run_seed, device, obs_noise_std=float(args.obs_noise_std))
+    x_obs = torch.as_tensor(field["x_obs"], dtype=torch.float64, device=device)
+    stage_x_eval = make_uniform_grid(int(args.stage_prediction_grid_size), dtype=torch.float64, device=device)
+    stage_y_truth = CASE01.truth_at(stage_x_eval).detach().cpu().numpy().reshape(-1, 1)
+
+    history: list[dict[str, Any]] = []
+    final_model: OKOH | None = None
+    final_emulator: ScalarEmulator | None = None
+    final_theta_samples: np.ndarray | None = None
+    stage = 0
+    total_start = time.perf_counter()
+
+    while True:
+        current_n = int(x_sim.shape[0])
+        stage_seed = run_seed + 101 * int(stage)
+        emulator = _fit_emulator_from_tensors(
+            x_sim=x_sim,
+            theta_sim=theta_sim,
+            y_sim=y_sim,
+            args=args,
+            device=device,
+            seed=stage_seed,
+        )
+        model, fit_elapsed = _fit_okoh(
+            emulator=emulator,
+            field=field,
+            args=args,
+            device=device,
+            seed=stage_seed,
+        )
+        theta_samples = model.posterior_samples()
+        record = _compact_stage(
+            stage=stage,
+            n_sim=current_n,
+            theta_samples=theta_samples,
+            model=model,
+            elapsed_sec=fit_elapsed,
+            x_sim=x_sim,
+            theta_sim=theta_sim,
+            y_sim=y_sim,
+            x_eval=stage_x_eval,
+            y_truth=stage_y_truth,
+            n_prediction_samples=int(args.prediction_samples),
+        )
+
+        final_model = model
+        final_emulator = emulator
+        final_theta_samples = theta_samples
+        if current_n >= int(args.max_sim):
+            record["selected"] = None
+            record["stop_reason"] = "max_sim_reached"
+            history.append(record)
+            break
+
+        current_batch_size = min(int(args.batch_size), int(args.max_sim) - current_n)
+        acquisition = _select_new_points(
+            emulator=emulator,
+            theta_samples=theta_samples,
+            x_obs=x_obs,
+            x_sim=x_sim,
+            theta_sim=theta_sim,
+            batch_size=current_batch_size,
+            args=args,
+            device=device,
+            seed=run_seed + 1009 + stage,
+        )
+        stop_by_wimse = (
+            (
+                float(args.wimse_var_tol) > 0.0
+                and float(acquisition.metadata["current_integrated_variance"]) <= float(args.wimse_var_tol)
+            )
+            or float(acquisition.metadata["best_one_step_reduction"]) <= float(args.wimse_abs_tol)
+            or float(acquisition.metadata["relative_one_step_reduction"]) <= float(args.wimse_rel_tol)
+        )
+        record["wimse"] = acquisition.as_numpy()
+        record["wimse_stop_metrics"] = {
+            "current_integrated_variance": acquisition.metadata["current_integrated_variance"],
+            "best_one_step_reduction": acquisition.metadata["best_one_step_reduction"],
+            "relative_one_step_reduction": acquisition.metadata["relative_one_step_reduction"],
+            "relative_batch_reduction": acquisition.metadata["relative_batch_reduction"],
+            "variance_tolerance": float(args.wimse_var_tol),
+            "absolute_tolerance": float(args.wimse_abs_tol),
+            "relative_tolerance": float(args.wimse_rel_tol),
+        }
+        if stop_by_wimse:
+            record["selected"] = None
+            record["candidate_if_continued"] = {
+                "x": _to_numpy(acquisition.selected_x),
+                "theta": _to_numpy(acquisition.selected_theta),
+                "inputs": _to_numpy(acquisition.selected_inputs),
+                "scores": _to_numpy(acquisition.selected_scores),
+                "indices": _to_numpy(acquisition.selected_indices),
+                "acquisition_metadata": acquisition.metadata,
+            }
+            record["stop_reason"] = "wimse_tolerance_reached"
+            history.append(record)
+            break
+
+        selected_inputs = acquisition.selected_inputs.to(dtype=torch.float64, device=device)
+        selected_y = eta_simulator(selected_inputs).reshape(-1, 1)
+        x_sim = torch.cat([x_sim, acquisition.selected_x.to(dtype=torch.float64, device=device)], dim=0)
+        theta_sim = torch.cat([theta_sim, acquisition.selected_theta.to(dtype=torch.float64, device=device)], dim=0)
+        y_sim = torch.cat([y_sim, selected_y], dim=0)
+        record["selected"] = {
+            "x": _to_numpy(acquisition.selected_x),
+            "theta": _to_numpy(acquisition.selected_theta),
+            "inputs": _to_numpy(acquisition.selected_inputs),
+            "y": _to_numpy(selected_y),
+            "scores": _to_numpy(acquisition.selected_scores),
+            "indices": _to_numpy(acquisition.selected_indices),
+            "acquisition_metadata": acquisition.metadata,
+        }
+        history.append(record)
+        selected_np = acquisition.selected_inputs.detach().cpu().numpy()
+        selected_preview = ", ".join(f"({float(x):.4f}, {float(theta):.4f})" for x, theta in selected_np)
+        print(
+            f"  [AL-OKOH] stage={stage:02d}, n_sim={current_n:03d}, "
+            f"score={float(acquisition.selected_scores[0].detach().cpu().item()):.4e}, "
+            f"next=[{selected_preview}]"
+        )
+        stage += 1
+
+    assert final_model is not None and final_emulator is not None and final_theta_samples is not None
+    x_eval = make_uniform_grid(401, dtype=final_model.dtype, device=device)
+    y_truth = CASE01.truth_at(x_eval).detach().cpu().numpy().reshape(-1, 1)
+    n_pred = min(int(args.prediction_samples), int(final_theta_samples.shape[0]))
+    pred = final_model.predict_with_uncertainty(x_eval, n_samples=n_pred)
+    discrepancy_pred = final_model.predict_discrepancy_with_uncertainty(x_eval, n_samples=n_pred)
+    state_samples = _posterior_state_samples(final_model)
+    outputscale_samples = _outputscale_samples(final_model)
+    elapsed_sec = time.perf_counter() - total_start
+    output_tag = str(getattr(args, "output_tag", "") or "").strip().strip("_")
+    output_suffix = "" if not output_tag else f"_{output_tag}"
+    run_out_dir = OUT_DIR if not output_tag else OUT_DIR / output_tag
+
+    result: dict[str, Any] = {
+        "schema_version": 1,
+        "method": METHOD_LABEL,
+        "case": "case01_bimodal_inadequate_simulator",
+        "active_learning": {
+            "acquisition": "posterior_weighted_joint_wimse",
+            "initial_sim": int(args.initial_sim),
+            "max_sim": int(args.max_sim),
+            "wimse_var_tol": float(args.wimse_var_tol),
+            "wimse_abs_tol": float(args.wimse_abs_tol),
+            "wimse_rel_tol": float(args.wimse_rel_tol),
+            "batch_size": int(args.batch_size),
+            "target_mode": args.al_target_mode,
+            "n_candidates": int(args.al_n_candidates),
+            "n_x_candidates": int(args.al_n_x_candidates),
+            "max_theta_candidates": int(args.al_max_theta_candidates),
+            "n_x_target": int(args.al_n_x_target),
+            "max_theta_targets": int(args.al_max_theta_targets),
+            "max_target_points": int(args.al_max_target_points),
+            "candidate_chunk_size": int(args.al_candidate_chunk_size),
+            "sampler": args.al_sampler,
+            "exclusion_radius": float(args.al_exclusion_radius),
+            "jitter": float(args.al_jitter),
+            "output_tag": output_tag,
+        },
+        "n_observations": int(n_obs),
+        "n_simulator_samples": int(x_sim.shape[0]),
+        "seed": int(run_seed),
+        "base_seed": int(args.seed),
+        "seeds": seeds,
+        "config": vars(args).copy(),
+        "device": str(device),
+        "theta_bounds": list(CASE01.theta_bounds),
+        "x_bounds": list(CASE01.x_bounds),
+        "obs_noise_std": float(args.obs_noise_std),
+        "mode_metrics": mode_metrics(final_theta_samples),
+        "prediction_metrics": prediction_metrics(final_model, x_eval, y_truth, n_pred, prediction=pred),
+        "posterior_summary": final_model.posterior_summary(),
+        "discrepancy_hyperparameters": final_model.discrepancy_hyperparameters(),
+        "projection_diagnostics": final_model.projection_diagnostics(),
+        "elapsed_sec": float(elapsed_sec),
+        "history": history,
+        "wimse_curve": _wimse_curve(history),
+        "X_obs": field["x_obs"],
+        "y_obs": field["y_obs"],
+        "y_true_obs": field["y_true"],
+        "X_sim": np.concatenate(
+            [x_sim.detach().cpu().numpy(), theta_sim.detach().cpu().numpy()],
+            axis=1,
+        ),
+        "x_sim": x_sim.detach().cpu().numpy(),
+        "theta_sim": theta_sim.detach().cpu().numpy(),
+        "y_sim": y_sim.detach().cpu().numpy(),
+        "x_eval": x_eval.detach().cpu().numpy(),
+        "y_truth_eval": y_truth,
+        "theta_samples": final_theta_samples,
+        "state_samples": state_samples,
+        "outputscale_samples": outputscale_samples,
+        "prediction": pred,
+        "discrepancy_prediction": discrepancy_pred,
+        "prediction_figure_path": _save_prediction_figure(
+            field=field,
+            x_eval=x_eval,
+            y_truth=y_truth,
+            prediction=pred,
+            out_dir=run_out_dir,
+            n_obs=int(n_obs),
+            n_sim=int(x_sim.shape[0]),
+            seed=int(run_seed),
+        ),
+        "discrepancy_figure_path": _save_discrepancy_figure(
+            x_eval=x_eval,
+            discrepancy=discrepancy_pred,
+            out_dir=run_out_dir,
+            n_obs=int(n_obs),
+            n_sim=int(x_sim.shape[0]),
+            seed=int(run_seed),
+        ),
+        "theta_kde_figure_path": _save_theta_kde_figure(
+            theta_samples=final_theta_samples,
+            out_dir=run_out_dir,
+            n_obs=int(n_obs),
+            n_sim=int(x_sim.shape[0]),
+            seed=int(run_seed),
+        ),
+        "std_decomposition_figure_path": _save_std_decomposition_figure(
+            x_eval=x_eval,
+            prediction=pred,
+            out_dir=run_out_dir,
+            n_obs=int(n_obs),
+            n_sim=int(x_sim.shape[0]),
+            seed=int(run_seed),
+        ),
+    }
+    artifact_path = run_out_dir / (
+        f"case01_al_okoh_nobs{int(n_obs):03d}_ninit{int(args.initial_sim):03d}"
+        f"_nstop{int(x_sim.shape[0]):03d}_seed{int(run_seed)}{output_suffix}.pt"
+    )
+    result["artifact_path"] = save_artifact(artifact_path, result)
+    return result
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--n-observations", type=int, nargs="+", default=[CASE01.n_observations])
+    parser.add_argument("--seed", type=int, default=20260520)
+    parser.add_argument("--device", type=str, default="cuda")
+    parser.add_argument("--initial-sim", type=int, default=4)
+    parser.add_argument("--max-sim", type=int, default=CASE01.n_simulator_samples)
+    parser.add_argument("--batch-size", type=int, default=3)
+    parser.add_argument("--wimse-var-tol", type=float, default=0.0)
+    parser.add_argument("--wimse-abs-tol", type=float, default=1e-6)
+    parser.add_argument("--wimse-rel-tol", type=float, default=1e-3)
+    parser.add_argument("--obs-noise-std", type=float, default=CASE01.obs_noise_std)
+    parser.add_argument("--emulator-kernel", type=str, default="rbf", choices=["rbf", "matern"])
+    parser.add_argument("--emulator-adam-steps", type=int, default=80)
+    parser.add_argument("--n-quadrature", type=int, default=None)
+    parser.add_argument("--projection-ridge", type=float, default=1e-8)
+    parser.add_argument("--pinv-rcond", type=float, default=1e-10)
+    parser.add_argument("--outputscale-lower", type=float, default=None)
+    parser.add_argument("--outputscale-upper", type=float, default=None)
+    parser.add_argument("--n-particles", type=int, default=800)
+    parser.add_argument("--n-mh-steps", type=int, default=5)
+    parser.add_argument("--initial-beta", type=float, default=0.25)
+    parser.add_argument("--target-cov", type=float, default=1.1)
+    parser.add_argument("--proposal-type", type=str, default="global_gaussian", choices=["global_gaussian", "hybrid_mixture"])
+    parser.add_argument("--prediction-samples", type=int, default=120)
+    parser.add_argument("--al-target-mode", type=str, default="obs", choices=["obs", "uniform", "sobol"])
+    parser.add_argument("--al-n-candidates", type=int, default=2048)
+    parser.add_argument("--al-n-x-candidates", type=int, default=0)
+    parser.add_argument("--al-max-theta-candidates", type=int, default=128)
+    parser.add_argument("--al-n-x-target", type=int, default=64)
+    parser.add_argument("--al-max-theta-targets", type=int, default=128)
+    parser.add_argument("--al-max-target-points", type=int, default=2048)
+    parser.add_argument("--al-candidate-chunk-size", type=int, default=64)
+    parser.add_argument("--al-sampler", type=str, default="sobol", choices=["sobol", "random", "lhs"])
+    parser.add_argument("--al-exclusion-radius", type=float, default=1e-8)
+    parser.add_argument("--al-jitter", type=float, default=1e-10)
+    parser.add_argument("--stage-prediction-grid-size", type=int, default=401)
+    parser.add_argument("--output-tag", type=str, default="")
+    parser.add_argument("--no-adapt-beta", action="store_true")
+    parser.add_argument("--quick", action="store_true")
+    parser.add_argument("--verbose", action="store_true")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    if args.quick:
+        args.max_sim = min(int(args.max_sim), int(args.initial_sim) + 2 * int(args.batch_size))
+        args.emulator_adam_steps = min(int(args.emulator_adam_steps), 35)
+        args.n_particles = min(int(args.n_particles), 80)
+        args.n_mh_steps = min(int(args.n_mh_steps), 2)
+        args.prediction_samples = min(int(args.prediction_samples), 24)
+        args.al_n_candidates = min(int(args.al_n_candidates), 256)
+        args.al_n_x_candidates = min(int(args.al_n_x_candidates), 16) if int(args.al_n_x_candidates) > 0 else 0
+        args.al_max_theta_candidates = min(int(args.al_max_theta_candidates), 48)
+        args.al_max_theta_targets = min(int(args.al_max_theta_targets), 48)
+        args.al_max_target_points = min(int(args.al_max_target_points), 384)
+        args.al_candidate_chunk_size = min(int(args.al_candidate_chunk_size), 32)
+        if args.n_quadrature is not None:
+            args.n_quadrature = min(int(args.n_quadrature), 32)
+
+    device = resolve_device(args.device)
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    for n_obs in args.n_observations:
+        print(
+            f"[{METHOD_LABEL}] n_obs={int(n_obs)}, "
+            f"n_sim={int(args.initial_sim)}->max{int(args.max_sim)}, device={device}"
+        )
+        result = _run_one(int(n_obs), args, device)
+        print(
+            f"  final_mode_weights=({result['mode_metrics']['left_mode_weight']:.3f}, "
+            f"{result['mode_metrics']['right_mode_weight']:.3f}), "
+            f"rmse={result['prediction_metrics']['prediction_rmse']:.4e}, "
+            f"elapsed={result['elapsed_sec']:.2f}s, artifact={result['artifact_path']}"
+        )
+
+
+if __name__ == "__main__":
+    main()
